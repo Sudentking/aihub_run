@@ -1,0 +1,18 @@
+[Unit]
+Description=AIHub Key Auto-Router
+Documentation=https://github.com/Sudentking/aihub_run
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/path/to/aihub-run/aihub-router
+ExecStart=/bin/bash /path/to/aihub-run/aihub-router/run.sh
+Restart=always
+RestartSec=10
+# Environment file - create from .env.example and fill in your credentials
+EnvironmentFile=/path/to/aihub-run/aihub-router/.env
+
+[Install]
+WantedBy=multi-user.target

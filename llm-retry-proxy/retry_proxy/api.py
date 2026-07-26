@@ -1,0 +1,700 @@
+import asyncio
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from urllib.parse import unquote
+
+import httpx
+from fastapi import Request
+from fastapi.responses import Response, StreamingResponse
+
+from .config import can_use_key_pool, log_capture, logger, settings
+from .dlp import inspect_json_body
+from .routes import ROUTES, is_excluded_path, match_route
+from .key_pool import KEY_POOLS
+from .retry import (
+    _mark_key_failure,
+    _tag,
+    filter_headers,
+    parse_model,
+    reset_client_ip,
+    set_client_ip,
+)
+from .stats import _normalize_provider, _req_succeeded, _upstream_window_stats, compute_key_pool_stats, compute_stats
+
+SKIP_REQUEST_HEADERS = {
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+    "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade",
+    "accept-encoding",
+}
+SKIP_RESPONSE_HEADERS = {"content-length", "transfer-encoding", "connection", "keep-alive", "content-encoding"}
+
+_GEMINI_MODEL_PATH = re.compile(
+    r"(?:^|/)models/([^/:]+):(?:generatecontent|streamgeneratecontent|embedcontent|batchgeneratecontent)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def classify_endpoint(path):
+    """Return a stable endpoint family for capability-aware key routing."""
+    normalized = (path or "").strip("/").lower()
+    if not normalized:
+        return ""
+    if _GEMINI_MODEL_PATH.search(normalized):
+        return "gemini"
+    segments = normalized.split("/")
+    if "images" in segments:
+        return "images"
+    if len(segments) >= 2 and segments[-2:] == ["chat", "completions"]:
+        return "chat"
+    for family in ("responses", "messages", "embeddings", "audio"):
+        if family in segments:
+            return family
+    return ""
+
+
+def parse_request_model(body, path=""):
+    model = parse_model(body)
+    if model:
+        return model
+    match = _GEMINI_MODEL_PATH.search((path or "").strip("/"))
+    return unquote(match.group(1)) if match else ""
+
+
+def parse_request_session_id(body):
+    """Extract Codex thread affinity without trusting it for authorization."""
+    try:
+        payload = json.loads(body or b"")
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    metadata = payload.get("client_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    for value in (
+        metadata.get("thread_id"),
+        metadata.get("session_id"),
+        payload.get("prompt_cache_key"),
+    ):
+        value = str(value or "").strip()
+        if value and len(value) <= 200 and all(ord(char) >= 0x20 for char in value):
+            return value
+    return ""
+
+
+def classify_model_scope(model, endpoint_family=""):
+    value = (model or "").strip().lower()
+    if value.startswith("claude"):
+        return "claude"
+    if value.startswith("gemini"):
+        image_markers = ("image", "imagen", "nano-banana")
+        if endpoint_family == "images" or any(marker in value for marker in image_markers):
+            return "gemini_image"
+        return "gemini_text"
+    return ""
+
+
+def _body_has_image(body):
+    """检测请求体是否包含 image_url 或 input_image。"""
+    if not body:
+        return False
+    lower = body.lower() if isinstance(body, (bytes, bytearray)) else body
+    if isinstance(lower, (bytes, bytearray)):
+        lower = lower[:32768].decode("utf-8", errors="replace").lower()
+    else:
+        lower = lower[:32768].lower()
+    markers = (
+        '"image_url"', "'image_url'", '"type":"image"', '"type": "image"',
+        '"input_image"', "'input_image'",
+    )
+    return any(marker in lower for marker in markers)
+
+
+_MODEL_REJECTION_CODES = {
+    "invalid_model", "model_not_found", "unsupported_model",
+    "model_not_supported", "model_unsupported",
+}
+_MODEL_REJECTION_MESSAGE = re.compile(
+    r"(?:\bmodel\b.{0,160}\b(?:does not exist|not found|is not supported|unsupported)\b"
+    r"|\b(?:invalid|unsupported)\s+model\b|模型(?:不存在|不支持|无效)|不支持(?:该|此)?模型)",
+    re.IGNORECASE,
+)
+
+
+def is_model_rejection_response(status_code, body):
+    """Recognize only explicit model capability failures from request-level 4xx."""
+    if status_code not in (400, 404, 422) or not body:
+        return False
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+
+    error = payload.get("error", payload)
+    stack = [error]
+    messages = []
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+                elif isinstance(item, str):
+                    normalized = re.sub(r"[\s-]+", "_", item.strip().lower())
+                    if key.lower() in ("code", "type", "reason") and normalized in _MODEL_REJECTION_CODES:
+                        return True
+                    if key.lower() in ("message", "detail", "error_description"):
+                        messages.append(item)
+        elif isinstance(value, list):
+            stack.extend(value)
+    return any(_MODEL_REJECTION_MESSAGE.search(message) for message in messages)
+
+
+def _sse_has_token(buffer):
+    while b"\n\n" in buffer:
+        event, buffer = buffer.split(b"\n\n", 1)
+        data = b"\n".join(line[5:].strip() for line in event.splitlines()
+                           if line.startswith(b"data:"))
+        if not data or data == b"[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except (ValueError, TypeError):
+            return True, buffer
+        candidates = []
+        known_stream_shape = False
+        if isinstance(payload, dict):
+            event_type = payload.get("type")
+            known_stream_shape = (
+                "choices" in payload or "delta" in payload
+                or isinstance(event_type, str) and event_type.startswith((
+                    "response.", "content_block_", "message_",
+                ))
+            )
+            candidates.extend((payload.get("delta"), payload.get("text")))
+            for choice in payload.get("choices") or []:
+                if isinstance(choice, dict):
+                    delta = choice.get("delta")
+                    candidates.append(delta.get("content") if isinstance(delta, dict) else delta)
+                    candidates.append(choice.get("text"))
+            nested = payload.get("delta")
+            if isinstance(nested, dict):
+                candidates.extend((nested.get("text"), nested.get("content")))
+        if any(isinstance(value, str) and value for value in candidates):
+            return True, buffer
+        if isinstance(payload, dict) and not known_stream_shape:
+            return True, buffer
+    return False, buffer
+
+
+def _new_responses_stream_state():
+    return {
+        "terminal": "",
+        "error": False,
+        "error_status": None,
+        "buffer": b"",
+    }
+
+
+def _response_event_status(payload):
+    candidates = []
+    if isinstance(payload, dict):
+        candidates.extend((payload.get("status_code"), payload.get("status")))
+        error = payload.get("error")
+        if isinstance(error, dict):
+            candidates.extend((error.get("status_code"), error.get("status"), error.get("code")))
+        response = payload.get("response")
+        if isinstance(response, dict):
+            nested_error = response.get("error")
+            if isinstance(nested_error, dict):
+                candidates.extend((nested_error.get("status_code"), nested_error.get("status"), nested_error.get("code")))
+    for value in candidates:
+        try:
+            status = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 400 <= status <= 599:
+            return status
+    return None
+
+
+def _consume_responses_sse(state, chunk):
+    state["buffer"] = (state["buffer"] + chunk).replace(b"\r\n", b"\n")
+    while b"\n\n" in state["buffer"]:
+        frame, state["buffer"] = state["buffer"].split(b"\n\n", 1)
+        event_name = ""
+        data_lines = []
+        for line in frame.splitlines():
+            if line.startswith(b"event:"):
+                event_name = line[6:].strip().decode("utf-8", errors="replace")
+            elif line.startswith(b"data:"):
+                data_lines.append(line[5:].strip())
+        if not data_lines:
+            continue
+        data = b"\n".join(data_lines)
+        if data == b"[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except (TypeError, ValueError, UnicodeDecodeError):
+            continue
+        event_type = payload.get("type") if isinstance(payload, dict) else ""
+        event_type = event_type or event_name
+        if event_type in ("response.completed", "response.incomplete"):
+            state["terminal"] = event_type
+        elif event_type in ("error", "response.failed", "response.error") or (
+            isinstance(payload, dict) and isinstance(payload.get("error"), dict)
+        ):
+            state["error"] = True
+            state["error_status"] = state["error_status"] or _response_event_status(payload)
+    if len(state["buffer"]) > 1_048_576:
+        state["buffer"] = state["buffer"][-65_536:]
+
+
+def _finish_responses_stream_state(state, content_type, saw_html=False, override=""):
+    if "text/event-stream" not in (content_type or "").lower():
+        return "invalid_content_type", (502 if saw_html else None), False
+    if state["error"]:
+        return "error", state["error_status"], False
+    if state["terminal"] == "response.completed":
+        return "completed", None, True
+    if state["terminal"] == "response.incomplete":
+        return "incomplete", None, True
+    if override:
+        return override, None, False
+    return "missing_terminal", None, False
+
+
+def _is_streaming_json(body):
+    try:
+        return json.loads(body).get("stream") is True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def outbound_request_headers(request_headers, path, model, config=settings):
+    headers = filter_headers(request_headers, SKIP_REQUEST_HEADERS)
+    # httpx decodes response bodies before ``aiter_bytes`` yields them, and
+    # the proxy consequently removes Content-Encoding downstream. Only offer
+    # encodings supported by the installed httpx decoders so compressed SSE
+    # bytes can never be forwarded as if they were plain UTF-8.
+    headers["accept-encoding"] = "gzip, deflate"
+    image_request = ("/images/" in f"/{(path or '').lower()}"
+                     or (model or "").lower().startswith(("gpt-image-", "image")))
+    if image_request and config.image_upstream_user_agent:
+        headers["user-agent"] = config.image_upstream_user_agent
+    if image_request and config.image_upstream_originator:
+        headers["originator"] = config.image_upstream_originator
+    return headers
+
+
+async def _run_until_disconnect(request, awaitable):
+    work = asyncio.create_task(awaitable)
+
+    async def watch_disconnect():
+        while True:
+            message = await request.receive()
+            if message.get("type") == "http.disconnect":
+                return
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        done, _ = await asyncio.wait((work, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return await work
+        return None
+    finally:
+        for task in (work, watcher):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, watcher, return_exceptions=True)
+
+
+def _summary_view(summary):
+    out = []
+    for name, b in summary.items():
+        measured = b["requests"] - b.get("cancelled", 0)
+        out.append({"name": name, "requests": b["requests"], "retries": b["retries"],
+                    "avg_retries": round(b["retries"] / b["requests"], 2) if b["requests"] else 0,
+                    "availability_pct": round(b["succeeded"] / measured * 100, 2) if measured else 0,
+                    "upstream_availability_pct": round(b.get("first_ok", 0) / measured * 100, 2) if measured else 0,
+                    "cancelled": b.get("cancelled", 0),
+                    "max_retries": b["max_retries"]})
+    return sorted(out, key=lambda x: x["requests"], reverse=True)
+
+
+def _cumulative(summary):
+    total = summary["total_requests"]
+    cancelled = summary.get("total_cancelled", 0)
+    measured = total - cancelled
+    return {"total_requests": total, "total_retries": summary["total_retries"],
+            "avg_retries": round(summary["total_retries"] / total, 2) if total else 0,
+            "availability_pct": round(summary["total_succeeded"] / measured * 100, 2) if measured else 0,
+            "upstream_availability_pct": round(summary.get("total_first_ok", 0) / measured * 100, 2) if measured else 0,
+            "succeeded": summary["total_succeeded"], "failed": summary["total_failed"],
+            "cancelled": cancelled,
+            "by_provider": _summary_view(summary["by_provider"]), "by_model": _summary_view({k: v for k, v in summary["by_model"].items() if not k.endswith("/(unknown)")}),
+            "by_key": _summary_view(summary.get("by_key", {})),
+            "by_status": [{"status": k, "count": v} for k, v in sorted(summary["by_status"].items(), key=lambda x: -x[1])],
+            "first_ts": summary.get("first_ts"), "last_ts": summary.get("last_ts")}
+
+
+def _request_ip(request):
+    for header in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
+        value = request.headers.get(header, "").strip()
+        if value:
+            return value.split(",", 1)[0].strip()
+    return request.client.host if request.client else ""
+
+
+def _key_pool_secrets():
+    return tuple(entry.key for pool in KEY_POOLS.values() for entry in pool.entries)
+
+
+def create_handlers(service, store, pool_sync=None):
+    async def health():
+        return {"status": "ok"}
+
+    async def stats_page():
+        if os.path.exists(settings.stats_html_path):
+            with open(settings.stats_html_path, encoding="utf-8") as f: return Response(f.read(), media_type="text/html; charset=utf-8")
+        return Response("stats.html not found", status_code=404)
+
+    async def stats_api(range="today", model="", provider="", plan_start="", rate_mode=""):
+        days = {"today": 1, "7d": 7, "30d": 30, "all": 0}.get(range, 1)
+        records = store.load(days)
+        selected_models = {m.strip() for m in model.split(",") if m.strip()} if model else set()
+        selected_providers = {p.strip() for p in provider.split(",") if p.strip()} if provider else set()
+        available_providers = sorted({r.get("provider", "") for r in records if r.get("provider")})
+        if selected_providers:
+            records = [r for r in records if r.get("provider") in selected_providers]
+        available_models = sorted({r.get("model", "") for r in records if r.get("model")})
+        if selected_models:
+            records = [r for r in records if r.get("model") in selected_models]
+        window = store.load(2); rate = store.load(30)
+        if selected_providers:
+            window = [r for r in window if r.get("provider") in selected_providers]
+            rate = [r for r in rate if r.get("provider") in selected_providers]
+        if selected_models:
+            window = [r for r in window if r.get("model") in selected_models]
+            rate = [r for r in rate if r.get("model") in selected_models]
+        now = datetime.now(); ps_dt = None
+        if plan_start:
+            try: ps_dt = datetime.fromisoformat(plan_start)
+            except (ValueError, TypeError): pass
+        def count_since(cutoff):
+            count = 0
+            for record in rate:
+                try:
+                    if datetime.fromisoformat(record.get("ts", "")) >= cutoff and _req_succeeded(record): count += 1
+                except (ValueError, TypeError): pass
+            return count
+        def sliding(): return count_since(now - timedelta(hours=5)), count_since(now - timedelta(days=7)), count_since(now - timedelta(days=30))
+        if rate_mode == "platform" and ps_dt:
+            whole_hour = now.replace(minute=0, second=0, microsecond=0)
+            c5h = count_since(max(whole_hour - timedelta(hours=5), ps_dt))
+            today_0800 = now.replace(hour=8, minute=0, second=0, microsecond=0)
+            if now < today_0800: today_0800 -= timedelta(days=1)
+            c_week = count_since(max(today_0800 - timedelta(days=7), ps_dt)); c_month = count_since(ps_dt)
+        elif rate_mode == "fixed" and ps_dt:
+            elapsed_days = max(0, (now - ps_dt).days); elapsed_5h = max(0, int((now - ps_dt).total_seconds() // 3600 // 5))
+            c5h = count_since(ps_dt + timedelta(hours=elapsed_5h * 5)); c_week = count_since(ps_dt + timedelta(days=(elapsed_days // 7) * 7)); c_month = count_since(ps_dt + timedelta(days=(elapsed_days // 30) * 30))
+        else: c5h, c_week, c_month = sliding()
+        cfg = {"provider": settings.provider, "upstream_url": settings.upstream_url,
+               "routes": [{"prefix": p or "/", "upstream": u, "provider": pv} for p, u, pv, _ in ROUTES],
+               "retry_status_codes": sorted(settings.retry_status_codes), "retry_interval": settings.retry_interval,
+               "retry_interval_429": settings.retry_interval_429, "retry_backoff": settings.retry_backoff,
+               "retry_backoff_max": settings.retry_backoff_max, "retry_backoff_429": settings.retry_backoff_429,
+               "retry_backoff_max_429": settings.retry_backoff_max_429, "max_retries": settings.max_retries, "timeout": settings.timeout}
+        pool_configs = []
+        for url, pool in KEY_POOLS.items():
+            pool_provider = _normalize_provider(pool.provider or settings.provider)
+            if not selected_providers or pool_provider in selected_providers:
+                pool_configs.append({"id": url, "upstream": url, "provider": pool_provider,
+                                     "keys": pool.status()})
+        return {"detail": compute_stats(records, range, cfg), "cumulative": _cumulative(store.summary), "range": range,
+                "record_count": len(records), "available_models": available_models,
+                "available_providers": available_providers, "upstream_windows": _upstream_window_stats(window),
+                "key_pools": compute_key_pool_stats(records, pool_configs, health_records=window),
+                "rate_counts": {"5h": c5h, "week": c_week, "month": c_month}}
+
+    async def logs_page():
+        if os.path.exists(settings.logs_html_path):
+            with open(settings.logs_html_path, encoding="utf-8") as f:
+                return Response(f.read(), media_type="text/html; charset=utf-8")
+        return Response("logs.html not found", status_code=404)
+
+    async def logs_history(since: int = 0):
+        return log_capture.history(since)
+
+    async def logs_stream(request: Request, since: int = 0):
+        async def event_gen():
+            q = log_capture.subscribe()
+            try:
+                for entry in log_capture.history(since):
+                    yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        entry = await asyncio.wait_for(q.get(), timeout=15)
+                        yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                log_capture.unsubscribe(q)
+        return StreamingResponse(event_gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
+
+    async def proxy(path: str, request: Request):
+        if is_excluded_path(path): return Response(status_code=404)
+        client_ip = _request_ip(request)
+        upstream, provider, remaining = match_route(path); url = f"{upstream}/{remaining}" if remaining else upstream
+        if request.url.query: url += f"?{request.url.query}"
+        logger.debug(f"{_tag(request.method, path, provider, '', client_ip)} 收到下游请求")
+        body = await request.body() if request.method not in ("GET", "HEAD") else b""
+        if settings.dlp_mode in ("audit", "block", "redact"):
+            if len(body) > settings.dlp_max_body_bytes:
+                logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP请求体超限 bytes={len(body)}")
+                if settings.dlp_mode in ("block", "redact"):
+                    return Response('{"error":{"type":"dlp_body_too_large","message":"Request body exceeds DLP inspection limit"}}', status_code=413, media_type="application/json")
+            else:
+                dlp = inspect_json_body(body, settings.dlp_rules, settings.dlp_exempt_start,
+                                        settings.dlp_exempt_end, settings.dlp_strip_exempt_markers,
+                                        mode=settings.dlp_mode,
+                                        rule_file=settings.dlp_rule_file,
+                                        allow_exemptions=settings.dlp_allow_exemptions,
+                                        decode_depth=settings.dlp_decode_depth,
+                                        decode_max_candidates=settings.dlp_decode_max_candidates,
+                                        decode_max_bytes=settings.dlp_decode_max_bytes,
+                                        known_secrets=_key_pool_secrets(),
+                                        known_secret_min_length=settings.dlp_known_secret_min_length)
+                if dlp.uninspectable and settings.dlp_fail_closed and body:
+                    logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP无法解析请求正文")
+                    return Response(
+                        '{"error":{"type":"dlp_uninspectable_body","message":"Request body cannot be inspected by DLP"}}',
+                        status_code=422, media_type="application/json",
+                    )
+                if dlp.limit_exceeded:
+                    logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP解码扫描超限")
+                    if settings.dlp_mode in ("block", "redact"):
+                        return Response(
+                            '{"error":{"type":"dlp_decode_limit_exceeded","message":"Request body exceeds DLP decode inspection limits"}}',
+                            status_code=413, media_type="application/json",
+                        )
+                if dlp.malformed_exemption:
+                    logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP豁免标记不完整")
+                    if settings.dlp_mode in ("block", "redact"):
+                        return Response('{"error":{"type":"dlp_malformed_exemption","message":"Malformed DLP exemption markers"}}', status_code=422, media_type="application/json")
+                else:
+                    body = dlp.body
+                if dlp.matched_rules:
+                    rules = ",".join(dlp.matched_rules)
+                    if dlp.blocked_rules:
+                        logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP拦截 rules={','.join(dlp.blocked_rules)}")
+                        payload = json.dumps({"error": {"type": "sensitive_data_blocked",
+                                             "message": "Request blocked by sensitive data policy",
+                                             "rules": list(dlp.blocked_rules)}}, ensure_ascii=False)
+                        return Response(payload, status_code=422, media_type="application/json")
+                    action = "脱敏" if dlp.redactions else "告警"
+                    count = f" count={dlp.redactions}" if dlp.redactions else ""
+                    logger.warning(f"{_tag(request.method, path, provider, '', client_ip)} DLP{action} rules={rules}{count}")
+                if dlp.exemptions:
+                    logger.info(f"{_tag(request.method, path, provider, '', client_ip)} DLP豁免 count={dlp.exemptions}")
+        endpoint_family = classify_endpoint(remaining)
+        model_name = parse_request_model(body, remaining)
+        session_id = parse_request_session_id(body)
+        model_scope = classify_model_scope(model_name, endpoint_family)
+        outbound_headers = outbound_request_headers(request.headers, remaining, model_name)
+        base_pool = KEY_POOLS.get(upstream)
+        pool_credential_ok = can_use_key_pool(request.headers)
+        if settings.proxy_api_key and pool_credential_ok and base_pool is None:
+            return Response(
+                '{"error":{"type":"key_pool_unavailable","message":"Key pool is unavailable for this upstream"}}',
+                status_code=503, media_type="application/json",
+            )
+        pool_access = bool(base_pool and pool_credential_ok)
+        needs_vision = pool_access and _body_has_image(body)
+        capability_routing = bool(
+            pool_access and (endpoint_family or needs_vision) and base_pool.has_routing_capabilities()
+        )
+        request_pool = base_pool.for_request(
+            model_name, remaining, endpoint_family, model_scope,
+            needs_vision=needs_vision,
+        ) if pool_access else None
+        if pool_access and request_pool is None:
+            error_type = (
+                "key_pool_no_compatible_route" if capability_routing else "key_pool_no_match"
+            )
+            message = (
+                "No compatible key pool route for this endpoint and model"
+                if capability_routing else "No key pool entry matches this request"
+            )
+            payload = json.dumps({"error": {
+                "type": error_type,
+                "message": message,
+                "model": model_name,
+                "endpoint_family": endpoint_family,
+                "provider": provider,
+                "upstream": upstream,
+                "reason": "capability_mismatch" if capability_routing else "manual_rule_mismatch",
+            }}, ensure_ascii=False)
+            return Response(payload, status_code=403, media_type="application/json")
+        key_pool = upstream if request_pool else ""
+        ip_token = set_client_ip(client_ip)
+        try:
+            result = await _run_until_disconnect(
+                request,
+                service.request(request.method, url, outbound_headers,
+                                body, path, provider, model_name, request_pool, session_id),
+            )
+        finally:
+            reset_client_ip(ip_token)
+        if result is None:
+            return Response(status_code=499)
+        response = result.response
+        winner_attempt = result.winner_attempt
+        total_sent = result.total_sent
+        last_status = result.last_status
+        retry_codes = result.retry_codes
+        first_ok = result.first_ok
+        key_id = result.key_id
+        key_attempts = getattr(result, "key_attempts", None) or []
+        start = result.started_at
+        log_record = {"method": request.method, "path": "/" + path,
+                      "provider": provider, "model": model_name,
+                      "upstream_status": last_status, "attempts": total_sent,
+                      "retries": max(total_sent - 1, 0), "retry_codes": retry_codes,
+                      "mode": service.hedge_mode_for(request_pool), "first_ok": first_ok,
+                      "key_id": key_id, "key_pool": key_pool, "key_attempts": key_attempts,
+                      "client_ip": client_ip}
+
+        async def write_log(final_status, succeeded, **extra):
+            record = dict(log_record)
+            record.update({"ts": datetime.now().isoformat(timespec="milliseconds"),
+                           "final_status": final_status,
+                           "duration_s": round(time.time() - start, 3),
+                           "succeeded": succeeded})
+            record.update(extra)
+            await store.write(record)
+
+        if response is None:
+            await write_log(503, False)
+            logger.error(f"{_tag(request.method, path, provider, model_name, client_ip)} 放弃({total_sent}发) {time.time() - start:.1f}s")
+            reason = getattr(result, "failure_reason", "")
+            message = reason or f"upstream overloaded after {total_sent} attempts"
+            payload = json.dumps({"error": {"message": message, "type": "upstream_error", "code": "503"}}, ensure_ascii=False)
+            return Response(payload, status_code=503, media_type="application/json", headers={"X-Forward-Attempts": str(total_sent)})
+        headers = filter_headers(response.headers, SKIP_RESPONSE_HEADERS); headers["X-Forward-Attempts"] = str(winner_attempt)
+        entry = getattr(result, "key_entry", None)
+        responses_stream = (
+            endpoint_family == "responses" and _is_streaming_json(body)
+            and response.status_code < 400
+        )
+        if not responses_stream:
+            await write_log(response.status_code, response.status_code < 400)
+        if (pool_sync is not None and request_pool is not None and entry is not None
+                and entry.group_id and model_name and 400 <= response.status_code < 500):
+            try:
+                error_body = await response.aread()
+            except (httpx.HTTPError, httpx.TransportError):
+                error_body = None
+            if error_body is not None:
+                if is_model_rejection_response(response.status_code, error_body):
+                    await pool_sync.mark_model_unsupported(
+                        upstream, entry.group_id, model_name,
+                    )
+                await response.aclose()
+                return Response(error_body, status_code=response.status_code, headers=headers)
+        # 流式响应禁用反向代理缓冲，否则 nginx/群晖反代会攒批 flush 导致远程访问"一顿一顿"
+        if "event-stream" in response.headers.get("content-type", "") or response.headers.get("content-length") is None:
+            headers["X-Accel-Buffering"] = "no"; headers["Cache-Control"] = "no-cache"
+        async def body_gen():
+            probe_buffer = b""
+            ttft_recorded = False
+            content_type = response.headers.get("content-type", "")
+            is_sse = "event-stream" in content_type
+            stream_state = _new_responses_stream_state()
+            bad_gateway_body = False
+            stream_override = ""
+            try:
+                async for chunk in response.aiter_bytes():
+                    if responses_stream and chunk:
+                        _consume_responses_sse(stream_state, chunk)
+                        if not is_sse:
+                            lower = chunk[:8192].lower()
+                            bad_gateway_body = bad_gateway_body or (
+                                b"502" in lower and (
+                                    b"bad gateway" in lower or b"<html" in lower
+                                )
+                            )
+                    if not ttft_recorded and response.status_code < 400 and chunk:
+                        if is_sse:
+                            probe_buffer += chunk.replace(b"\r\n", b"\n")
+                            if len(probe_buffer) > 65536:
+                                probe_buffer = probe_buffer[-65536:]
+                            found, probe_buffer = _sse_has_token(probe_buffer)
+                        else:
+                            found = True
+                        if found:
+                            ttft_recorded = True
+                            sent_at = getattr(result, "response_started_mono", 0.0)
+                            if request_pool is not None and entry is not None and sent_at > 0:
+                                request_pool.record_ttft(entry, time.monotonic() - sent_at)
+                    yield chunk
+            except httpx.TransportError as e:
+                stream_override = "transport_error"
+                logger.warning(f"{_tag(request.method, path, provider, model_name, client_ip)} 流式中断 #{winner_attempt} {e!r} 总{time.time() - start:.2f}s")
+            except asyncio.CancelledError:
+                stream_override = "cancelled"
+                raise
+            finally:
+                try:
+                    await response.aclose()
+                finally:
+                    if responses_stream:
+                        stream_status, stream_error_status, succeeded = _finish_responses_stream_state(
+                            stream_state, content_type, bad_gateway_body, stream_override,
+                        )
+                        if not succeeded and entry is not None:
+                            availability = None if stream_status == "cancelled" else False
+                            for attempt in reversed(key_attempts):
+                                if attempt.get("key_id") == entry.key_id:
+                                    attempt["available"] = availability
+                                    break
+                            if stream_status != "cancelled":
+                                _mark_key_failure(
+                                    request_pool, entry, settings,
+                                    stream_error_status or 0,
+                                    session_id=session_id,
+                                )
+                        error_tag = f" 内嵌HTTP={stream_error_status}" if stream_error_status else ""
+                        if succeeded:
+                            logger.info(
+                                f"{_tag(request.method, path, provider, model_name, client_ip)} "
+                                f"Responses流结束 status={stream_status} HTTP={response.status_code} "
+                                f"总{time.time() - start:.2f}s"
+                            )
+                        elif stream_status == "cancelled":
+                            logger.info(
+                                f"{_tag(request.method, path, provider, model_name, client_ip)} "
+                                f"Responses流客户端已结束 HTTP={response.status_code} "
+                                f"总{time.time() - start:.2f}s"
+                            )
+                        else:
+                            logger.warning(
+                                f"{_tag(request.method, path, provider, model_name, client_ip)} "
+                                f"Responses流失败 status={stream_status} HTTP={response.status_code}"
+                                f"{error_tag} 总{time.time() - start:.2f}s"
+                            )
+                        extra = {"stream_status": stream_status}
+                        if stream_error_status:
+                            extra["stream_error_status"] = stream_error_status
+                        await write_log(response.status_code, succeeded, **extra)
+        return StreamingResponse(body_gen(), status_code=response.status_code, headers=headers, media_type=response.headers.get("content-type"))
+    return health, stats_page, stats_api, logs_page, logs_history, logs_stream, proxy

@@ -1,0 +1,17 @@
+[Unit]
+Description=LLM Retry Proxy
+Documentation=https://github.com/Sudentking/aihub_run
+After=network-online.target
+Wants=network-online.target aihub-router.service
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/path/to/aihub-run/llm-retry-proxy
+ExecStart=/usr/bin/python3 /path/to/aihub-run/llm-retry-proxy/main.py
+Restart=always
+RestartSec=5
+EnvironmentFile=/path/to/aihub-run/llm-retry-proxy/.env
+
+[Install]
+WantedBy=multi-user.target
